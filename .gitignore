@@ -48,7 +48,7 @@ htmlcov/
 .tox/
 
 # Environment / secrets. Real production secrets do NOT live in project repos —
-# they live in the private `infra-secrets` repo (see CLAUDE.md "Secrets").
+# they live in the private secrets repo (see CLAUDE.md "Secrets").
 # Committed `.env.development` (non-sensitive local defaults; see CLAUDE.md) is
 # NOT matched here, so it stays tracked. Machine-local real values go in the
 # gitignored `.env.development.local` (caught by `.env.*.local`).
@@ -58,7 +58,7 @@ htmlcov/
 !.env.example
 !.env.*.example
 
-# Guard: no SOPS-encrypted secrets in a project repo (they belong in infra-secrets).
+# Guard: no SOPS-encrypted secrets in a project repo (they belong in the private secrets repo).
 *.sops
 *.sops.yaml
 !*.sops.yaml.example

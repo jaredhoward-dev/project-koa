@@ -9,7 +9,7 @@ Audit for secrets / env vars / API keys that should be server-only but are reach
 Two trust boundaries, and a leak crosses one of them:
 
 - **Client vs server.** Anything the frontend reads as a public variable (`PUBLIC_*`, `VITE_*`, `NEXT_PUBLIC_*`, a mobile build constant) ships inside the bundle to every user; everything else must stay server-side. A static frontend has no server-only path to hide a secret in.
-- **This repo vs the secret store.** Production secrets live SOPS-encrypted in the **private sibling `infra-secrets` repo** (`infra-secrets/<project>/…`), **not** in this repo. An encrypted `*.sops` payload must not be committed here either: if this repo is (or may become) public, ciphertext in public history is a permanent artefact even after rotation.
+- **This repo vs the secret store.** Production secrets live SOPS-encrypted in the **private sibling secrets repo** (`<secrets-repo>/<project>/…`), **not** in this repo. An encrypted `*.sops` payload must not be committed here either: if this repo is (or may become) public, ciphertext in public history is a permanent artefact even after rotation.
 
 Find any key on the wrong side of either boundary.
 
@@ -19,7 +19,7 @@ Find any key on the wrong side of either boundary.
 
 1. **No secret files in THIS repo.**
    - `git ls-files | grep -E '\.sops(\.ya?ml|\.json)?$'` should return nothing, backed by a `.gitignore` guard (`*.sops`, `*.sops.yaml`). A tracked one is **High** on its own; treat every key inside it as needing rotation *if* it was ever a real value.
-   - In `../infra-secrets/<project>/` (if checked out), confirm by inspecting the file's **structure only** that it's SOPS-encrypted: per-value `ENC[AES256_GCM,…]` (YAML/JSON) or a single `"data": "ENC[…]"` blob (unstructured `.env` / `.tfvars` input), plus a `sops:` metadata block (`kms` recipient ARNs, `mac`, `version`). Any plaintext top-level value is Critical.
+   - In `../<secrets-repo>/<project>/` (if checked out), confirm by inspecting the file's **structure only** that it's SOPS-encrypted: per-value `ENC[AES256_GCM,…]` (YAML/JSON) or a single `"data": "ENC[…]"` blob (unstructured `.env` / `.tfvars` input), plus a `sops:` metadata block (`kms` recipient ARNs, `mac`, `version`). Any plaintext top-level value is Critical.
    - A SOPS file edited without `sops <file>` (e.g. `vim` on the blob) loses integrity — the `mac` won't validate. Flag a confirmed direct edit.
 
 2. **Plaintext env files absent from git, now and ever.**
@@ -76,7 +76,7 @@ For each: the literal env-var name and the file:line, what should change. **Neve
 - The frontend's env-import surface and any `CLAUDE.md` static-only rule
 - `.github/workflows/*.yml` — the credential-bearing workflows (deploy, terraform, release, any bot that pushes)
 - `.github/workflows/secret-scan.yml`, the gitleaks pre-commit hook and `.claude/hooks/security-patterns*` — the scanners already running
-- `../infra-secrets/README.md` and `../infra-secrets/.sops.yaml` — the estate secrets model and per-project KMS creation rules
+- `../<secrets-repo>/README.md` and `../<secrets-repo>/.sops.yaml` — the estate secrets model and per-project KMS creation rules
 - `docs/deployment.md § Secrets`, `docs/secrets-rotation.md` (if present) — the fix half of every Critical
 
 ## Delegate to

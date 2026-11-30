@@ -1,5 +1,5 @@
 ---
-description: Audit the project's GDPR posture — lawful basis, consent, DSAR, retention, transfers, age gate, breach plan
+description: Audit the project's GDPR / UK GDPR posture — controller-vs-processor role, lawful basis, consent, DSAR, erasure-vs-immutability, retention, transfers, residency claims, age gate, breach plan
 ---
 
 Audit the GDPR / UK GDPR posture of this monorepo. The goal is a punch list the user can fix before opening signup to EU / UK / EEA users.
@@ -7,6 +7,8 @@ Audit the GDPR / UK GDPR posture of this monorepo. The goal is a punch list the 
 ## Goal
 
 GDPR fines are calibrated to global revenue, not local impact. The headline numbers (€20M or 4% of global turnover) get the press; the actual launch risk is reviewer rejection by Apple / Google Play if no in-app privacy policy + account-deletion + age-gate exist. Find every gap.
+
+**Get the role right first, because it decides who owes what.** A consumer app is the **controller** of its users' data: consent banners, privacy policy, DSAR UI, age gate are on you. A B2B platform is usually the **processor** for each customer (the tenant org is the controller) and every external adapter a tenant switches on is a **sub-processor** — there, the failure mode is less "no consent banner" and more "we promised the controller something in the DPA that the code cannot deliver". Many products are both (controller for their own account holders, processor for the data customers upload). State the role per data category before checking anything.
 
 ## What to check
 
@@ -27,6 +29,12 @@ GDPR fines are calibrated to global revenue, not local impact. The headline numb
 10. **Records of processing (Art 30).** Do we maintain a Record of Processing Activities (the RoPA)? It's a sub-processor list + lawful basis matrix. The output of `/audit/third-party-data-flows` is essentially this — confirm we have a static copy.
 11. **Cookie / ePrivacy.** ePrivacy Directive (still in force; the GDPR did not replace it) requires consent for non-essential cookies + scripts. Audit the load order of every third-party SDK on the web entry.
 12. **DPIA (Art 35).** Continuous location + biometric data are explicitly named in EDPB guidance as "high-risk processing" requiring a DPIA before launch. Is there one?
+13. **Art 28 processor duties (if processor for anyone).** Walk the DPA template: assist with data-subject requests, notify breaches without undue delay, sub-processor notice and objection rights, deletion / return at termination, audit rights. For each commitment, is there code or a runbook that actually performs it? A promise with no mechanism is **High**.
+14. **Erasure vs immutability is documented, not just handled.** Append-only audit logs, WORM / Object-Lock buckets, financial records with statutory retention, and backups **cannot** be erased on request. That's defensible (Art 17(3)(b) legal obligation) only if the privacy policy / DPA states what survives erasure and why. Undocumented → **High**: it's the finding a DPO raises first.
+15. **Retention is on, not just configurable.** A retention sweep that ships disabled by default, or a per-tenant window nobody sets, doesn't satisfy storage limitation (Art 5(1)(e)). Check for a default window per record class, an operator instruction to enable it, and what happens to object-storage files and backups when a row ages out.
+16. **Transfers per configured provider, not per theoretical one.** For each provider actually enabled in this deployment, its processing region and transfer mechanism (SCCs / UK IDTA / adequacy). A latent adapter nobody has configured is a **pre-activation blocker**, not a live violation — say which it is.
+17. **Residency claims.** If the product shows a "data residency" setting or marketing claim, does data actually stay there? An advisory region pin that nothing routes on must say so plainly in the UI — "Data Residency: EU" that doesn't move data is a misrepresentation risk. An unknown region must fail safe (unknown), never default to "aligned".
+18. **Special categories in uncontrolled containers.** Even with a clean schema, free-text fields, chat messages and uploaded documents can carry Art 9 data. Note the container is uncontrolled.
 
 ## Report
 
@@ -35,12 +43,16 @@ GDPR fines are calibrated to global revenue, not local impact. The headline numb
 - **Medium** — best-practice gap (no retention policy, no RoPA, no DPIA on live-location).
 - **Low** — defence-in-depth (no admin-access audit log, no per-request data-handling log).
 
-For each: regime cite (GDPR Art X / UK ICO guidance / EDPB op-N) + concrete fix scope (file or "policy doc + product change").
+For each: regime cite (GDPR Art X / UK ICO guidance / EDPB op-N), concrete fix scope, and whether the fix is **code, doc, or a business decision** — mixing those three is what makes GDPR punch lists stall. Breach-runbook findings: a runbook that can't answer "which users / tenants were affected?" is Medium at best.
 
 End with a **clean** list of GDPR areas that look fine.
 
 ## Delegate to
 
-Use the `compliance-auditor` agent: `"Audit the GDPR / UK GDPR posture of this monorepo."`
+Use the `compliance-auditor` agent: `"Audit the GDPR / UK GDPR posture of this monorepo — role per data category first, then lawful basis, consent, DSAR, erasure-vs-immutability, retention defaults, transfers for configured providers, residency claims, and breach readiness."`
 
 Read-only. Findings only. Always end legal claims with "ask counsel if unsure" — this is not legal advice.
+
+## Output → `reviews/`
+
+Persist the findings to `reviews/audit-gdpr.md` (gitignored working notes — see `reviews/README.md`), not only to chat: one finding per entry with a `[ ]` status box, grouped by severity. If the file already exists from a prior run, update it in place — `[x]` resolved (with the fix commit), `[~]` deferred (with the reason) — rather than overwriting. The audit is otherwise read-only on the codebase; writing this one findings file is the allowed exception.

@@ -1,133 +1,88 @@
 ---
-description: Audit the Terraform stacks under infra/ — IAM least-privilege, encryption, drift hygiene, cost + DR guardrails
+description: Audit the Terraform under infra/ and the deploy pipeline — OIDC least-privilege, deploy-workflow gates, state backend, S3/CloudFront/Lambda/KMS hardening, secrets discipline, cost + DR guardrails, and drift between the code and the deployment docs
+argument-hint: "[iam|network|data|observability] (optional; default: all)"
 ---
 
-Audit the Terraform stacks at `infra/` against the architecture documented in `docs/architecture.md` and `docs/deployment.md`.
+Audit the Terraform under `infra/` and the AWS-facing CI against the architecture documented in `docs/deployment.md` (and `docs/architecture.md`, `infra/README.md`).
 
 ## Goal
 
-The web app's blast radius runs through these stacks: a permissive OIDC trust policy makes the entire AWS account writable from a fork's PR; a public S3 bucket undoes the privacy story for the order data; a missing `lifecycle.ignore_changes` makes Terraform fight CI on every deploy. Catch the high-cost mistakes before `terraform apply` reaches a real account.
+Two distinct risks, and it matters which one a finding belongs to:
 
-## Files in scope (the whole `infra/` directory)
+1. **What can reach the account.** A permissive OIDC trust policy on the deploy role turns a fork's PR into account write access — the one finding that makes everything else moot.
+2. **What is actually built.** A public bucket, a missing security header, an unbounded log group, a `lifecycle.ignore_changes` that silently lets console drift accumulate. And: `infra/` is often deliberately scoped to part of the target architecture. Don't report an absent module as a misconfiguration — report it as scope, and flag it only if a doc or workflow claims it exists.
 
-All ten `.tf` files plus the encrypted tfvars + template:
+The audit keeps code, docs and workflow describing the same reality. Catch the high-cost mistakes before `terraform apply` reaches a real account.
 
-- `main.tf` — root module, providers
-- `variables.tf` — input variables, validation
-- `outputs.tf` — exported values (the source of the GitHub Actions repo vars)
-- `s3_cloudfront.tf` — static site hosting + distribution + ACM cert + Route 53 records
-- `api_gateway.tf` — backend API surface
-- `lambda.tf` — backend function + IAM role + log group (HTTP-only handler post-Phase-1; the EventBridge-dispatch branch that handled the old monthly PII sweep was removed at the Day 8 cutover)
-- `dynamodb.tf` — orders table with per-item TTL (the `ttl` attribute drives PII retention now; there is no longer a `pii_cleanup.tf` — the file was deleted at Phase 1)
-- `security_headers.tf` — CloudFront response-headers policy (CSP, HSTS, frame-options, etc.)
-- `github_oidc.tf` — GitHub OIDC federation + deploy role
-- `budget.tf` — AWS Budgets monthly cap + notifications
-- `terraform.tfvars.sops` — encrypted variable values
-- `terraform.tfvars.example` — committed template
+<!-- Adapt: list this repo's stacks/files here (bootstrap, modules, per-env roots, github-oidc, dns). -->
 
 ## What to check
 
-1. **State backend.** `infra/main.tf` declares `backend "s3"` with:
-   - `bucket = "my-project-tfstate"`, `key = "prod/terraform.tfstate"`, `region = "<aws-region>"`
-   - `encrypt = true`
-   - Locking via `dynamodb_table = "my-project-tfstate-lock"` (the legacy DynamoDB pattern — `bin/setup.sh` bootstraps both bucket and lock table together).
+1. **State backend.** Every stack has `backend "s3"` with `encrypt = true` and locking. Prefer S3-native locking (`use_lockfile = true`, Terraform ≥ 1.10); a legacy `dynamodb_table = …` lock is a Low with the migration noted (drop the table alongside). The state bucket has versioning, a Public Access Block, SSE, and no `force_destroy = true` — it pre-exists Terraform, so verify via the bootstrap path (an estate-bootstrapped account's tfstate bucket comes from `new-project-account.sh`), not the plan.
 
-   **Audit calls:**
-   - Bucket exists + has versioning + has Public Access Block — confirm via the bootstrap script (not via TF since the bucket pre-exists the state). Flag if `bin/setup.sh` is missing any of these.
-   - DynamoDB lock table exists and has `LockID` as its hash key.
-   - Consider recommending migration to **S3-native locking** (`use_lockfile = true`, Terraform ≥ 1.10) as a future cleanup — drops the DynamoDB resource entirely, saves a few cents/month, simpler bootstrap. Not a current finding; surface as a Low / Note unless the user asks for the upgrade.
+2. **OIDC trust policy (highest blast radius).** The deploy role's trust policy pins **both** `token.actions.githubusercontent.com:aud = "sts.amazonaws.com"` **and** a specific `:sub`:
+   - environment-scoped — `repo:<owner>/<repo>:environment:production` (works for release-tag deploys, where a `ref:refs/heads/main` subject would reject the real event), **or**
+   - ref-scoped to exactly the intended ref (`ref:refs/tags/<component>@*` for prod, `ref:refs/heads/main` for preview).
+   A `StringLike` wildcard on `:sub`, or the condition missing, is **Critical**. The OIDC provider is one per account — if another stack created it, this one imports it rather than duplicating.
 
-2. **OIDC trust policy (`github_oidc.tf`).**
-   - `aws_iam_role.github_actions` has a trust policy (built by `data "aws_iam_policy_document" "github_actions_trust"`) with TWO `StringEquals` conditions:
-     - `token.actions.githubusercontent.com:aud = "sts.amazonaws.com"`
-     - `token.actions.githubusercontent.com:sub = "repo:${var.github_repo}:environment:production"`
-   - **This is environment-scoped, not branch-scoped.** Release-gated deploys run with `github.ref = refs/tags/<tag>`, so a `ref:refs/heads/main` or `ref:refs/tags/*` subject pattern would reject the actual deploy events. Workflows must declare `environment: production` to assume the role; the environment is created by `bin/setup.sh` and carries the deploy-related repo vars.
-   - If the `:sub` condition gets weakened to a wildcard (`StringLike` with `*`) or removed entirely, that's the canonical "fork PR can assume your role" footgun — Critical.
-   - `aws_iam_openid_connect_provider.github` has `client_id_list = ["sts.amazonaws.com"]` and a non-empty `thumbprint_list`. The provider is a one-per-account resource; if another project in the same AWS account already created it, this file imports it rather than duplicating (see the header comment in `github_oidc.tf`).
-   - The role's attached policies (`aws_iam_role_policy` / `aws_iam_role_policy_attachment`) are scoped per-resource: S3 actions limited to the project's bucket ARN (no `*`), Lambda actions limited to the project's function ARN, CloudFront limited to `CreateInvalidation` on the project distribution. **No `iam:*` / `sts:AssumeRole` / `secretsmanager:*` on the deploy role.**
+3. **Deploy-role permissions.** Per-resource ARNs only: S3 actions on the project's bucket ARNs, Lambda actions on the project's function ARNs, CloudFront limited to `CreateInvalidation` on its distribution. **No `iam:*`, `sts:AssumeRole`, `secretsmanager:*`, or account-wide `kms:*`.**
 
-3. **S3 buckets (`s3_cloudfront.tf`).** Every bucket:
-   - `aws_s3_bucket_public_access_block` with all four flags `true`
-   - `aws_s3_bucket_versioning` enabled
-   - `aws_s3_bucket_server_side_encryption_configuration` set
-   - `aws_s3_bucket_policy` grants `Principal: { Service = "cloudfront.amazonaws.com" }` ONLY (not `Principal: "*"`) and conditions on `AWS:SourceArn`
-   - No legacy `aws_s3_bucket_acl` (modern API forbids ACLs)
-   - A lifecycle rule expiring non-current versions (cost guardrail)
+4. **The deploy workflow's gates.** Every AWS-touching job declares `environment: production` (and the environment has a required reviewer — say so if you can't confirm it); a kill switch, if used, is a **repository** variable in a job-level `if` (an environment-scoped variable doesn't resolve in `if`); a `concurrency` group with `cancel-in-progress: false` so a deploy is never killed half-applied; every action pinned by SHA.
 
-4. **CloudFront distribution (`s3_cloudfront.tf` + `security_headers.tf`).** Every behavior:
-   - `viewer_protocol_policy = "redirect-to-https"` (default) or `"https-only"` (origin behaviors)
-   - `minimum_protocol_version = "TLSv1.2_2021"` or stricter
-   - `origin_access_control_id` on the S3 origin (not the legacy `origin_access_identity`)
-   - `response_headers_policy_id` attached to BOTH default and ordered behaviors
-   - The response-headers policy in `security_headers.tf` has `strict_transport_security` (max_age ≥ 1 year, `include_subdomains`, `preload`), `content_type_options` (nosniff), `referrer_policy` (`strict-origin-when-cross-origin`), and `frame_options = "DENY"`.
-   - **CSP is intentionally absent** — the file's header comment documents this as a deliberate choice ("the static site loads first-party JS plus Google Fonts and <CMS> images; defining a watertight CSP for that without breaking things is more work than it's worth at this scale"). **Don't flag CSP-absent as a finding** unless the project has started accepting user-generated content (e.g. comments on products) — at that point CSP becomes worth the work. If you find the rationale comment is gone but CSP is still missing, that's a Low.
-   - `price_class = "PriceClass_100"` or `PriceClass_200` (not `PriceClass_All` unless documented).
-   - SPA fallback `custom_error_response` rewrites 404/403 → 200 + `/404.html` (per `frontend/CLAUDE.md` § SPA fallback). Don't break this — `/shop/[slug]` depends on it.
+5. **S3 buckets.** Every bucket: `aws_s3_bucket_public_access_block` with all four flags `true`; versioning enabled; SSE configured (against a customer-managed KMS key if the project claims one — not `AES256`); a bucket policy with a concrete principal (`Service = "cloudfront.amazonaws.com"` + `AWS:SourceArn`, or a specific role) — never `Principal: "*"`; no legacy `aws_s3_bucket_acl`; a lifecycle rule expiring non-current versions (version sprawl is an unbounded bill).
 
-5. **Lambda function (`lambda.tf`).**
-   - `runtime = "nodejs22.x"` (matches the root `package.json` engines).
-   - `architectures = ["arm64"]` (Graviton is cheaper for the same code).
-   - `memory_size` + `timeout` reasonable.
-   - The execution role has only `AWSLambdaBasicExecutionRole` attached unless extra perms are documented.
-   - `aws_cloudwatch_log_group` for the Lambda has `retention_in_days` set (default infinite is a cost trap; recommend 30 or 90).
-   - If a `lifecycle.ignore_changes` exists, the list is **minimal** — anything beyond `filename`/`source_code_hash` is suspicious.
+6. **Controls the project asserts — verify end to end.** If docs claim a control to customers or auditors (Object Lock / WORM on an audit-log bucket, KMS rotation, encryption at rest, a retention period), confirm the resource implements it **at least as strongly as the doc claims**: Object Lock enabled *at bucket creation* (it can't be added later), retention mode and period matching the doc, governance vs compliance mode chosen deliberately (governance can be bypassed with a privileged permission). A mismatch is High — it's a control you assert.
 
-6. **PII retention on the DynamoDB orders table (`dynamodb.tf`).**
-   - The table has a `ttl` block: `attribute_name = "ttl"`, `enabled = true`. Matches `docs/security.md § PII retention`.
-   - The `ttl` attribute on each row is set to `createdAt + 365 days` (Unix seconds) by `backend/src/orders-store.ts:buildPiiItem`. Verify the math hasn't drifted.
-   - The pre-Phase-1 `pii_cleanup.tf` (EventBridge schedule + Lambda permission) was deleted at the Day 8 cutover. If you see that file, the Phase 1 migration is incomplete — flag.
-   - Same for the Lambda's old scheduled-event dispatcher branch in `backend/src/lambda.ts` — the Phase 1 handler is HTTP-only.
+7. **CloudFront.** Every behavior: `viewer_protocol_policy` `redirect-to-https` / `https-only`; `minimum_protocol_version` `TLSv1.2_2021` or stricter; `origin_access_control_id` on S3 origins (not legacy OAI); `origin_protocol_policy = "https-only"` on function origins; a `response_headers_policy_id` on **both** default and ordered behaviors, with HSTS (≥ 1 year, `include_subdomains`, `preload`), `nosniff`, `strict-origin-when-cross-origin`, `frame_options = "DENY"`, and a `content_security_policy` (`default-src 'self'` plus listed origins is the floor; a deliberate omission must be documented in a comment and is only defensible on a site with no user-generated content). `price_class` `PriceClass_100` / `_200` unless `PriceClass_All` is justified. An SPA fallback (`custom_error_response`) that rewrites 403/404 → 200 must not swallow responses a function answers itself (e.g. a share-page 404 carrying `noindex`).
 
-7. **API Gateway (`api_gateway.tf`).**
-   - HTTP API (not REST API — cheaper, no edge cases we need).
-   - CORS: `allow_origins` matches `frontend/.env.example`'s `PUBLIC_API_URL` host (the production frontend domain). No `*` wildcard. No localhost in prod.
-   - No `route_settings` with unbounded throttling — at least set `throttling_burst_limit` and `throttling_rate_limit` on `$default` to a sane value (per-second 100ish; per-IP rate limits already exist in `backend/src/rate-limit.ts`, but API Gateway is the global cap).
+8. **Lambda / functions.** A supported runtime (flag one within a quarter of deprecation); `arm64` unless a dependency forbids it; sane `memory_size` / `timeout`; the execution role has only `AWSLambdaBasicExecutionRole` unless extra permissions are documented; a log group with `retention_in_days` set (default is forever); a function URL with `authorization_type = "NONE"` only when fronted by CloudFront, with CORS `allow_origins` restricted to the site; an alias (`live`) that the URL/integration targets rather than `$LATEST`, so rollback is `update-alias`; `reserved_concurrent_executions` set where a runaway would cost money.
 
-8. **KMS keys.** The SOPS key (`alias/my-project-sops` in `<aws-region>`) is provisioned out-of-band by `bin/sops-init.sh`, not by this Terraform module. Confirm no `.tf` file tries to manage it (would conflict). DynamoDB SSE-KMS, if added, uses the AWS-managed `aws/dynamodb` key, not the SOPS CMK (per `docs/orders-pii-split-plan.md`).
+9. **API Gateway (if any).** HTTP API unless REST features are needed; CORS origins are the production domain(s) — no `*`, no localhost in prod; `$default` route throttling (`throttling_burst_limit` / `throttling_rate_limit`) set as the global cap on top of any per-IP app limits.
 
-9. **Secrets handling.**
-   - `infra/terraform.tfvars.sops`: encrypted (verify `sops:` block at the end + ENC[...] values). Plaintext sibling `infra/terraform.tfvars` is gitignored.
-   - Variables holding secrets marked `sensitive = true`.
-   - No `output` exposes a sensitive value without `sensitive = true`.
+10. **KMS.** `enable_key_rotation = true`; `deletion_window_in_days ≥ 7`; one key per environment (not shared between prod and preview); an `aws_kms_alias` beside each key; a key policy with no `Principal: "*"` / root-plus-wildcard-action shape. The **sops key** (`alias/<project>-sops`) is created by the estate account bootstrap and used only by the private `infra-secrets` repo — no `.tf` here may manage it, and app keys use a distinct alias.
 
-10. **Provider + Terraform pinning.** Every stack has a `versions.tf` (or equivalent) with `required_version = ">= 1.13"` (or current) and pinned `required_providers`. Provider versions use `~> X.Y` or exact pins. `.terraform.lock.hcl` should be committed.
+11. **Secrets discipline.** No ciphertext and no plaintext secret in this repo: production secrets are sops files in `../infra-secrets/<project>/`. Confirm no `*.sops.yaml` / `secrets.enc.yaml` / decrypted `terraform.tfvars` / `*.tfstate*` / `*.tfplan` is tracked; `infra/.gitignore` covers them; an `infra/.sops.yaml`, if present, declares **no** `creation_rules` (so `sops --encrypt` under `infra/` fails closed); the tracked `terraform.tfvars.example` holds placeholders only; secret variables and outputs are `sensitive = true`. Any tracked ciphertext is a finding even though encrypted — if the repo is public, history is exposure.
 
-11. **Budget guardrails (`budget.tf`).**
-   - `aws_budgets_budget` resource exists with a sane `monthly_budget_limit_usd` (the documented baseline is single-digit dollars/month given the traffic level).
-   - Three notifications minimum: `ACTUAL > 50 %`, `ACTUAL > 100 %`, `FORECASTED > 100 %`.
-   - `budget_alert_emails` non-empty (a budget with zero subscribers is a no-op).
+12. **Provider + Terraform pinning.** `required_version` and pinned `required_providers` (`~> X.Y` or exact) in every stack; `.terraform.lock.hcl` committed for every initialised stack, **multi-platform** (an `h1:` hash per provider for `linux_amd64`, `darwin_arm64`, `darwin_amd64`) so a teammate on another OS doesn't rewrite it.
 
-12. **Drift hygiene.** Read every `lifecycle { ignore_changes = [...] }` block — list each one and confirm:
-    - It's there because CI legitimately mutates the field.
-    - The list is minimal. Anything else is silent-drift-enabling.
+13. **Cross-region wiring.** CloudFront ACM certificates live in `us-east-1`: a module declaring `configuration_aliases = [aws.us_east_1]`, the cert using `provider = aws.us_east_1`, and every caller passing it. Wrong wiring surfaces as a cert-validation hang.
 
-13. **Tagging.** Every resource that supports `tags` has them, and the tag set includes at minimum `project = "my-project"`, `managed_by = "terraform"`. Tag-based cost attribution depends on this.
+14. **Drift hygiene.** List every `lifecycle { ignore_changes = [...] }` and confirm each field is there because CI legitimately mutates it (`filename`, `source_code_hash`, a function `version`, an alias's `function_version`) and the list is minimal — `ignore_changes = [tags]` silently lets console changes accumulate.
 
-14. **No CloudFront / WAF gaps.** The site is static; the realistic attack is volumetric (denial-of-wallet via CloudFront egress + Lambda invocations from a botnet hitting `POST /orders`). Backend already has per-IP rate limiting; API Gateway throttling is the global cap. If a WAF is provisioned anywhere, confirm it's attached to the distribution; if not, flag as a Low (the project is small enough that WAF is over-engineering, but worth surfacing).
+15. **Naming and tagging.** Per-env stacks name every resource with an env suffix (`local.resource_prefix = "<project>-${var.env}"`) — a global name collides between prod and preview. Every taggable resource carries at least `project`, `env`, `managed_by = "terraform"` (via `default_tags` or a passed-through `var.tags`).
+
+16. **Cost + DR guardrails.** Budgets and alarms are **not** in the estate account baseline — each project's own infra owns them. So: is there an `aws_budgets_budget` (with `ACTUAL > 50%`, `ACTUAL > 100%`, `FORECASTED > 100%` notifications and non-empty subscribers) and alarm coverage here, and if not, does a doc own the gap? Cross-check the stated RTO/RPO in the DR doc against what the resources provide — versioning + lifecycle is not a tested restore; flag any restore procedure the code can't support.
+
+17. **Code ↔ docs drift.** `infra/README.md`'s layout table against `ls infra/`; `docs/deployment.md`'s architecture against the resources. A file listed but absent (or present but undocumented) is a Low that predicts a bigger one — it's how a stale claim about a control survives an audit.
+
+## Areas (optional argument)
+
+For a large stack, split by `$ARGUMENTS` and spawn one agent per area in parallel: `iam` (2–4, 10), `network` (7, 9, 13), `data` (5, 6, 11, 16-DR), `observability` (8 log groups, 16 alarms). Spend has its own command, `/audit/cost-controls`. Merge the reports; where two areas report the same root cause, list it once.
 
 ## Report
 
-- **Critical** — OIDC trust policy too broad, public S3 bucket without OAC, plaintext secrets file committed, IAM role with `*` permissions.
-- **High** — bucket versioning off, missing PAB on a bucket, CloudFront serving non-HTTPS, Lambda runtime deprecated (nodejs18.x or older), role permissions overscoped (`*` instead of specific ARNs), `terraform.tfvars` not gitignored, no AWS budget.
-- **Medium** — log retention infinite, missing security headers, weak CSP, missing tags, drift-prone resource (no `ignore_changes` on a CI-mutated field), CloudFront `PriceClass_All` without justification.
-- **Low** — version pin loose (no `~>`), undocumented `lifecycle` choice, missing `sensitive = true` on a borderline value, no WAF.
+- **Critical** — an OIDC trust policy a fork can satisfy; a bucket reachable publicly; a deploy role with account-wide IAM / KMS / secrets actions; a real credential or decrypted tfvars tracked in the repo.
+- **High** — an asserted control the code doesn't implement (or implements more weakly than the doc claims); a deploy job missing `environment: production`; bucket versioning off or PAB missing; CloudFront serving non-HTTPS; a deprecated runtime; role permissions on `*` instead of specific ARNs; `terraform.tfvars` not gitignored; no budget anywhere.
+- **Medium** — infinite log retention; missing security headers or an undocumented missing CSP; missing tags; a drift-prone resource; unpinned action or provider; `PriceClass_All` without justification; no alarm ownership.
+- **Low** — README drift; a recommended modernisation (S3-native locking); loose version pin; undocumented `lifecycle` choice; missing `sensitive = true` on a borderline value; missing KMS alias.
 
-For each finding: file:line + the concrete change to make. Don't apply fixes without explicit confirmation.
+For each finding: `file:line`, the resource, the exact attribute to change, and — for a doc/code mismatch — which side you judge right and why.
 
 ## Useful starting points
 
-- `infra/README.md` — the apply-order walkthrough
-- `infra/CLAUDE.md` — per-workspace conventions
-- `infra/github_oidc.tf` — the highest blast-radius file
-- `infra/s3_cloudfront.tf` — site hosting + CDN
-- `infra/lambda.tf` + `infra/api_gateway.tf` — backend surface
-- `infra/security_headers.tf` — CSP + HSTS + friends
-- `docs/deployment.md` — what the architecture is supposed to look like; finding deltas against that doc IS a finding
+- `infra/README.md` — the apply-order walkthrough and stack list
+- The `github-oidc` stack / file — the highest blast-radius surface
+- The bootstrap stack (state bucket) and per-env roots
+- `.github/workflows/deploy*.yml`, `terraform.yml`
+- `docs/deployment.md`, `docs/architecture.md`, the DR / backup doc — finding deltas against them IS a finding
 - `docs/security.md` — risk register
-- `docs/architecture.md` — system diagram
 
 ## Delegate to
 
-`general-purpose` agent with this file as the prompt body. The audit reads ~10 small `.tf` files plus checks 2–3 conditions per file, well within one agent's reading window.
+Use the `infra-auditor` agent with `"Audit area - all"` (or one area — `iam`, `network`, `data`, `observability` — per agent on a large stack), plus `repo-security-auditor` for the OIDC trust policy and deploy-workflow gates: `"Audit the Terraform under infra/ plus the AWS deploy workflow — OIDC trust-policy least-privilege, deploy-workflow gates, state backend, S3/CloudFront/Lambda/KMS hardening, asserted controls vs code, secrets discipline, cost + DR guardrails, and drift between the docs and the actual files."`
 
-Read-only. Findings only. Don't run `terraform plan` or `terraform apply` — those reach AWS.
+Read-only. Findings only. Don't run `terraform plan` or `terraform apply` — those reach AWS. A `terraform validate` / test run with mocked providers and no credentials is fine.
+
+## Output → `reviews/`
+
+Persist the findings to `reviews/audit-infra.md` (gitignored working notes — see `reviews/README.md`), not only to chat: one finding per entry with a `[ ]` status box, grouped by severity. If the file already exists from a prior run, update it in place — `[x]` resolved (with the fix commit), `[~]` deferred (with the reason) — rather than overwriting. The audit is otherwise read-only on the codebase; writing this one findings file is the allowed exception.

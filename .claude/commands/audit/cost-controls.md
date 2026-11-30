@@ -1,136 +1,102 @@
 ---
-description: Verify spend safeguards across AWS, the <CMS>, <email-service>, and <payment-processor> — no single failure should produce a runaway bill
+description: Verify spend safeguards across cloud, metered APIs (LLM, email, SMS), the data platform, and clients — compute the worst-case monthly ceiling and confirm no single failure can produce a runaway bill
 ---
 
-Audit every layer that bounds runaway spend across the stack. The realistic cost-vector accidents for this project: a leaked <email-service> / <CMS> API token, an unauthenticated Lambda burst from a botnet, a CloudFront egress flood, a <CMS> dataset overrun, a <payment-processor>-volume spike (legit or otherwise). Each one should be capped by **at least one** independent ceiling — none should run unbounded for hours before someone notices.
+Audit every layer that bounds runaway spend. Realistic cost-vector accidents: a leaked metered-API key (LLM, email, SMS), an unauthenticated function burst from a botnet, a CDN / storage egress flood, a queue or retry loop that never stops, a data-platform quota overrun, a buggy client retry loop multiplied by every install. Each should be capped by **at least two independent ceilings** — one in code / IaC, one at the provider (a console spend cap, a quota) — and none should run unbounded for hours before someone notices. A path with a single ceiling is a finding.
 
 ## Goal
 
-The baseline cost at launch is **~R380/month** (per `docs/architecture.md` cost analysis — AWS + the <CMS> paid plan + domain). A finding is anything that lets the bill exceed that by an order of magnitude before any alarm fires. <payment-processor> is per-transaction (no monthly subscription), so it doesn't have a runaway-cost path the way a token-billed AI service does — but it still has a real cost per legitimate order, which means a botnet hammering `POST /orders` indirectly hits <payment-processor> volume too.
+The deliverable answers one question: **what is the most this can cost in a month, and how quickly would we know?** Start from the expected baseline in the cost doc (`docs/deployment.md` § Cost, or wherever the projection lives). A finding is anything that lets the bill exceed it by an order of magnitude before any alarm fires.
+
+<!-- Adapt: name the baseline, the metered providers, and the cost doc. -->
 
 ## What to check
 
-### 1. Backend rate limiting
+### 1. Worst-case ceiling table
 
-`backend/src/rate-limit.ts` is the in-memory per-IP fixed-window limiter applied to:
+For every compute unit, compute the ceiling with arithmetic and `file:line`: reserved concurrency × memory × a month of seconds (functions), max tasks × size (containers), max tokens × max requests (metered APIs). Compare the sum with the budget limit. A unit with **no** ceiling (unbounded concurrency, no per-request token cap) is the headline finding.
 
-| Route | Window | Max per IP | Wired in |
-|---|---|---|---|
-| `POST /orders` | 15 min | 5 | `backend/src/routes/orders.ts` |
-| `POST /enquiries` | 15 min | 5 | `backend/src/routes/enquiries.ts` |
-| `GET /orders/:ref` | 1 min | 20 | `backend/src/routes/order-lookup.ts` |
-| `POST /webhooks/<payment>-webhook` | 1 min | 60 | `backend/src/routes/<payment>-webhook.ts` |
-| `POST /webhooks/cms-order` | 1 min | 60 | `backend/src/routes/cms-webhook.ts` |
+### 2. Metered endpoints — per-user caps, server-side
 
-Verify:
-- The limiter is wired into every public-facing route (`GET /products`, `/gallery`, `/testimonials`, and `/health` are intentionally unlimited — they're cacheable / unprivileged reads).
-- The 5/15min limits for `POST /orders` and `POST /enquiries` match the documented value in `docs/security.md § Risk 2`.
-- The 20/min limit on `GET /orders/:ref` lets a customer legitimately repeat-poll the tracking page without hitting the limit but caps a scripted enumeration attempt.
-- The 60/min webhook limits are permissive enough that a legitimate <payment-processor> / <CMS> retry burst isn't rate-limited (<CMS>'s IPs are stable; <payment-processor>'s are well-known) but still bound a runaway loop.
+The endpoint that spends money per request with no human in the loop (an LLM chat / assistant, an SMS sender, an image generator) is usually the biggest lever:
 
-**Caveat**: the limiter is per-Lambda-instance (in-memory). API Gateway's throttling is the cross-instance cap — see check 2 below.
+- A finite **daily / monthly cap per user and per tier**, enforced **in the request handler before** the provider call starts — never only in the UI. Pinned by a test, so removing it or setting it to `Infinity` fails CI.
+- A finite **per-request cap** (`max_tokens`, message size) passed on **every** provider call path — grep for any call that omits it. A paid tier with no daily cap still needs a per-request cap.
+- A rate-limit function / middleware wired into every function that calls a paid third party.
 
-### 2. API Gateway throttling
+### 3. Global circuit breakers
 
-`infra/api_gateway.tf` should declare `throttling_burst_limit` and `throttling_rate_limit` on the `$default` route. The per-Lambda-instance rate limiter doesn't catch a distributed attack across many fresh Lambda cold-starts; API Gateway is the global cap.
+Per-user caps fail open when thousands of stolen accounts each spend their quota at once:
 
-- Limits set: green.
-- Unbounded throttling on `$default`: flag as High (this is the single most important cost-runaway gate for this project given how low the legitimate traffic is).
+- Function **reserved concurrency** set and small on the metered path, in every environment (flag an env that omits it); a sane `timeout`.
+- A **throttle alarm** that pages someone — a cap that's hit with nobody noticing means abuse went undetected.
+- An edge rate rule (WAF rate-based statement, scope-down filtered to the metered path so it doesn't throttle static assets) attached to the distribution, or a documented reason there isn't one.
+- API Gateway `$default` route throttling as the cross-instance cap on top of any in-memory per-IP limiter (in-memory limiters are per instance and don't see a distributed burst).
+- **Provider console caps** — a hard monthly spend limit on the production LLM key, a monthly send cap on the email provider. These can't be enforced in code: say whether the operator has confirmed each, and flag an unconfirmed one as High (a key leak bypasses every IaC guard).
 
-### 3. AWS account budget
+### 4. Loops, retries and fan-out
 
-`infra/budget.tf` should declare an `aws_budgets_budget`:
+- Every **producer → queue → consumer** cycle (worker ↔ job queue, worker → fetcher → worker, a webhook that enqueues work that calls the same webhook) and what guarantees it terminates.
+- **Retry storms**: every queue has a DLQ, a bounded `maxReceiveCount`, a visibility timeout longer than the handler's timeout, and partial-batch failure reporting so one bad message doesn't redrive the whole batch.
+- **Server-side fan-out caps**: sweeps, schedules, feeds, recipients-per-notification, auto-runs — each bounded by a constant, not by user data.
+- **Schedules**: cron intervals sane (minutely is suspicious); no job that re-enqueues itself without a bound.
+- **Cascades**: a downstream outage must not cascade into emails (send the owner notification *after* the write succeeds); a webhook replay must be idempotent, not a duplicate email or charge; a 429 from a metered provider is handled, never auto-retried into a loop.
 
-- **`monthly_budget_limit_usd`** is reasonable — single-digit dollars/month given current scale. Anything over $50 without justification is suspicious for this project's traffic.
-- **Three notifications minimum**: `ACTUAL > 50 %`, `ACTUAL > 100 %`, `FORECASTED > 100 %`. Forecasted is the only one that catches a runaway *during* the month — actual lags by up to 24 h. Missing forecasted → High.
-- **`budget_alert_emails` non-empty** in `terraform.tfvars` (encrypted). A budget with zero subscribers is a no-op.
+### 5. Requests that bill even when rejected
 
-### 4. CloudWatch log retention
+A direct hit on a function URL / API endpoint bills an invocation even when auth rejects it. Confirm the public surface sits behind the CDN / gateway caps above, or that the rejection is cheap.
 
-A static site with poor cache-hit ratio can be drained on egress; a chatty Lambda with infinite log retention bleeds money slowly. Check:
+### 6. Growth
 
-- Every `aws_cloudwatch_log_group` in `infra/*.tf` has `retention_in_days` ≤ 90 (default = forever = $0.50/GB/month forever).
-- The Lambda log group specifically — `/aws/lambda/<function-name>` — has it set.
-- (Historical: the Phase-0 EventBridge `pii_cleanup` schedule was deleted at the Day 8 cutover. PII retention is now handled by DynamoDB per-item TTL in `infra/dynamodb.tf`, which has no log group of its own. If you see this comment still mentioning a `pii_cleanup` schedule, that's the stale reference to flag.)
+- Every log group has `retention_in_days` ≤ 90 (default is forever).
+- Buckets expire non-current versions; container registries have a lifecycle policy; database storage autoscaling has a max.
+- Fixed costs that creep in (NAT gateways, idle load balancers, provisioned capacity) are deliberate and in the cost doc.
+- CDN `price_class` is `PriceClass_100` / `_200` unless `PriceClass_All` is justified by where users actually are.
 
-### 5. CloudFront cost guardrails
+### 7. Account budget
 
-- `price_class = "PriceClass_100"` or `_200` (not `_All`). PriceClass_All bills from every edge location regardless of where users actually live, and the site's audience is South African.
-- S3 lifecycle expiring non-current versions on the site bucket — missing = unbounded version growth at $0.023/GB/month forever.
-- No WAF needed at current scale (over-engineering for the traffic level) — but if one's been added, confirm it's attached and the scope-down filter doesn't accidentally rate-limit legitimate users.
+- An `aws_budgets_budget` (or the cloud's equivalent) exists, **declared once per account** (an account-wide budget declared in both prod and preview stacks double-notifies).
+- At least `ACTUAL > 50%`, `ACTUAL > 100%`, **`FORECASTED > 100%`** — forecast is the only one that catches a runaway *during* the month; actual lags by up to 24 h.
+- Subscribers non-empty, enforced by a `validation` block on the variable. The limit is sane against the baseline — a multi-thousand limit without explanation defeats the point.
+- Data-platform spend alerts (egress, compute) configured in its console — a manual check; say whether it's confirmed.
 
-### 6. <email-service> quota
+### 8. Clients — feedback loops
 
-<email-service>'s free tier is 100 emails/day, 3,000/month. Customer-facing emails fire on:
+A buggy retry loop on every install is a denial-of-wallet attack:
 
-- Order creation → owner notification + customer pending-payment (2 emails/order).
-- ITN payment confirmation → customer "payment received" (1/order).
-- Status change in <CMS> Studio → customer status email (1/transition; typically 2-3 transitions per order).
+- Failed uploads / syncs back off (exponential or fixed interval), never retry on every connectivity change — 50 queued items after a day offline should be 50 sequential uploads, not 50 × N.
+- A 429 / quota-exhausted response surfaces to the user; it never triggers an automatic resend.
+- Background sync intervals are hourly-ish, not minutes × every device.
 
-At ~50 orders/month, that's ~250 emails/month — comfortable within free tier.
+### 9. Documentation matches reality
 
-Verify:
-- The <email-service> client (raw `fetch` in `backend/src/email.ts`, per `backend/CLAUDE.md`) handles 429 responses gracefully — doesn't bomb the user-facing request, doesn't auto-retry into a loop.
-- A burst of order failures (<CMS> write error) doesn't cascade-email the owner — `backend/src/routes/orders.ts` sends the owner notification AFTER the <CMS> write, so a <CMS> outage means no spam, but verify.
-- If `<EMAIL_SERVICE>_API_KEY` ever leaks, the daily/monthly cap on the <email-service> console is the only thing standing between the attacker and a giant bill. Surface as a manual check: "confirm the <email-service> project has its monthly send cap set to a value matching expected legitimate volume (e.g. 1,000/month, not unlimited)."
-
-### 7. <CMS> dataset growth
-
-<CMS> charges per-dataset row count and asset storage on paid plans. At current scale we're on Growth ($15/month, comfortable). The migration to Free (per `docs/orders-pii-split-plan.md`) caps things differently — Free is 2 datasets, 20 user seats. Neither is hit at current scale.
-
-Verify:
-- No automated process is hammering <CMS> writes. (Phase 1+ note: there is no scheduled job touching <CMS> at all — PII retention is now DynamoDB-side TTL. Any EventBridge rule still targeting the backend Lambda is unexpected; flag.)
-- The <CMS> webhook on order changes fires per-mutation — bounded by the operator's editing rate. Safe.
-- Customer-facing surfaces (`POST /orders`) write one <CMS> doc per call. With backend rate limiting + API Gateway throttling in front of it, <CMS> write volume is bounded.
-
-### 8. <payment-processor> volume
-
-<payment-processor> charges per-transaction (~2.9% + R2). Cost scales with legitimate orders. The denial-of-wallet path here is: attacker hits `POST /orders` thousands of times → backend creates <CMS> order docs + <payment-processor> redirect URLs → no real charges because the attacker doesn't complete the redirect, BUT we've burned Lambda invocations + <CMS> rows + <email-service> emails.
-
-The protections:
-
-- Backend rate limiter (check 1) → caps per-IP per-window.
-- API Gateway throttling (check 2) → caps cross-instance globally.
-- <payment-processor>-side ITN sig verification (check 4 below) → ensures we never confirm a fake payment.
-
-### 9. <payment-processor> ITN-side checks
-
-If an attacker can fake an ITN callback, they can mark unpaid orders as `payment_received` and trigger downstream emails. Verify:
-
-- `backend/src/routes/<payment>-webhook.ts` verifies the MD5 signature over the **raw body** (per `backend/CLAUDE.md`).
-- `amount_gross` is cross-checked against the stored `amountZar` — mismatches rejected.
-- Status state machine is idempotent — replaying an ITN against an already-confirmed order is a no-op, not a duplicate email.
-
-### 10. Documentation matches reality
-
-This audit's value depends on the docs being honest:
-
-- `docs/security.md § Risk 8` (cost / spend) and `§ Risk 10` (<payment-processor> integrity) match the current code.
-- `docs/architecture.md` cost table reflects the actual baseline (~R380/month or whatever the current configuration produces).
-- The proposed `docs/orders-pii-split-plan.md` cost table (R77/month post-migration) is internally consistent.
+The cost doc's projection, the tier limits in the paywall / pricing doc, and the configured values in code and IaC agree. Setup docs don't still tell the operator to configure billing alerts by hand if they're now in Terraform.
 
 ## Report
 
-- **Critical** — `aws_budgets_budget` missing entirely, API Gateway throttling unbounded on `$default`, <payment-processor> ITN signature not verified (already verified per code; flag if the diff weakens it), <email-service> API key in a path that auto-retries on 429.
-- **High** — log retention infinite, AWS budget exists but no `FORECASTED` notification (catches runaway only after the fact), `budget_alert_emails` empty / placeholder, CloudFront `PriceClass_All` without justification, no per-IP rate limit on `POST /orders`.
-- **Medium** — missing S3 lifecycle for non-current versions, <CMS> webhook handler does anything non-idempotent on status change, PII cleanup logs not captured.
-- **Low** — doc drift between `docs/architecture.md` cost table and configured values, alarm exists but not subscribed to a real email, <email-service> console-side monthly cap unconfirmed.
+Lead with the worst-case table and the one-paragraph answer to "most per month, and how fast would we know?". Then:
 
-For each finding: file:line + the concrete change. Don't apply fixes without explicit confirmation.
+- **Critical** — a metered credential with no provider-side cap *and* no code cap; unbounded concurrency on a metered path in prod; no budget anywhere; an unterminated queue / retry loop.
+- **High** — a per-user cap removed, infinite, or UI-only; a provider console cap unconfirmed; budget with no `FORECASTED` notification or no subscribers; no gateway throttling; infinite log retention; `PriceClass_All` without justification.
+- **Medium** — WAF rule missing / detached / unscoped; client retry loop without backoff; missing lifecycle on versions or images; data-platform alerts unconfirmed; a fan-out bounded by user data.
+- **Low** — doc drift; missing `validation` on budget subscribers; an alarm not subscribed to a real address.
+
+For each finding: `file:line`, the concrete change, and its cost effect.
 
 ## Useful starting points
 
-- `backend/src/rate-limit.ts` — the in-memory limiter
-- `backend/src/routes/orders.ts`, `<payment>-webhook.ts`, `order-lookup.ts`, `cms-webhook.ts` — wired routes
-- `infra/budget.tf` — account-wide spend ceiling
-- `infra/api_gateway.tf` — request-rate cap
-- `infra/lambda.tf` — log retention, runtime, reserved concurrency
-- `infra/s3_cloudfront.tf` — CDN cost levers
-- `docs/security.md § Risk 8` + `§ Risk 10` — risk register
-- `docs/architecture.md` — cost projection these guards defend
+- The metered-endpoint handler and its tier-limit constants + the test that pins them
+- The rate-limit middleware / DB function
+- IaC: budgets, function concurrency + alarms, CDN + WAF, queues + DLQs, log groups
+- Client sync / retry services
+- The cost doc and the pricing / paywall doc
 
 ## Delegate to
 
-`general-purpose` agent with this file as the prompt body. Cross-cuts code + IaC + docs + provider-console gaps, so it doesn't fit one of the specialised auditors.
+The `infra-auditor` agent (`.claude/agents/audit/`) with this file as the prompt body and `"Audit area - cost"` as the first sentence. For code paths outside `infra/` (LLM calls, job fan-out, retry loops) it reads the application code too.
 
-Read-only. Findings only. The audit must NOT mutate IaC, run `terraform plan`, hit AWS / <CMS> / <email-service> APIs, or load-test the backend — a load test against `POST /orders` is itself a small spend event.
+Read-only. Findings only. The audit must NOT mutate IaC, run `terraform plan` / `apply`, hit cloud or provider APIs, or load-test anything — a load test against a metered endpoint is itself a spend event. Offer fixes, one path-scoped commit per finding on a PR branch, with each fix's cost effect.
+
+## Output → `reviews/`
+
+Persist the findings to `reviews/audit-cost-controls.md` (gitignored working notes — see `reviews/README.md`), not only to chat: one finding per entry with a `[ ]` status box, grouped by severity. If the file already exists from a prior run, update it in place — `[x]` resolved (with the fix commit), `[~]` deferred (with the reason) — rather than overwriting. The audit is otherwise read-only on the codebase; writing this one findings file is the allowed exception.

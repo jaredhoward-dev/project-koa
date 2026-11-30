@@ -1,79 +1,99 @@
 ---
-description: Polish the UI/UX of a single page or component to this site's quality bar — section-rhythm layouts, image-led product cards, dl-based legal disclosures, mobile-first stacking, leaf-and-cream design tokens. Delegates to the `ui-polisher` agent.
-argument-hint: <page-route or component path>
+description: Polish the UI/UX of a single page, screen, or component to the project's quality bar (docs/design/ or the agent's design language). Delegates to the `ui-polisher` agent (`.claude/agents/design/`); `/polish-ui review <target|diff>` runs the read-only `ui-reviewer` instead, when the project has one.
+argument-hint: "[review] <route, screen, component path, or 'diff'>"
 ---
 
 Polish the UI/UX of `$ARGUMENTS` using the `ui-polisher` agent.
+
+The design agents live in `.claude/agents/design/`. `ui-polisher` edits; `ui-reviewer` (if this project has it) only reports. A project with more than one UI platform may split the polisher per platform (e.g. a web polisher and a mobile polisher) — the dispatch rules below cover that.
+
+<!-- Adapt: name the project's design-language doc (e.g. docs/design/ui-playbook.md) and its platforms in the table below. -->
+
+## Review mode
+
+If `$ARGUMENTS` starts with `review`, don't polish. Resolve the rest of the argument with the rules below (or, for `review diff` / bare `review`, use the working diff; `review <branch>` → that branch against `origin/main`), spawn `ui-reviewer` with "review: <resolved path or 'the working diff'>. Output the format from your spec.", relay its report verbatim (findings ranked by impact), and stop — nothing is edited, nothing to commit. Offer to run the polisher on the Critical findings. Run `/polish-ui review diff` before landing any UI change.
+
+If the project has no `ui-reviewer`, say so and offer `/check` instead.
+
+## Scope by platform
+
+| Platform | Path prefix | Agent | Verification |
+| --- | --- | --- | --- |
+| Web | `<web-app>/` | `ui-polisher` | type-check + screenshot + affected e2e |
+| Mobile (if any) | `<mobile-app>/` | `ui-polisher` (or a mobile polisher) | analyzer + widget / golden test |
+
+Anything else (backend, workers, infra, docs) is out of scope — polish is for user-facing surfaces only. If the project keeps a generated or mirrored copy of a UI tree (a byte-identical twin app, a generated client), **edit the source side only** and let the mirroring agent copy it across in the same commit.
 
 ## When to use this command
 
 **Right fit:**
 
-- A page where the hierarchy is muddled — the most important thing isn't at the top, or chrome / boilerplate competes with content for the first viewport.
-- A page whose archetype doesn't match its data — flat prose where a `<dl>` would surface structure, a 3-column grid for two items, a long unstructured policy doc.
-- A page that doesn't collapse cleanly on mobile (SA traffic skews mobile — two-column desktop layouts must stack, touch targets must be ≥44px).
-- A page leaking raw ISO dates, arbitrary hex colors that should be design tokens, arbitrary `rem` spacing that breaks the `--space-*` rhythm.
-- A component used in multiple places (`Button`, `Cart`, `<payment-processor>Redirecting`) where consistency across surfaces matters.
+- A page where the hierarchy is muddled — the most important thing isn't at the top, or chrome / boilerplate competes with content for the first viewport; a dashboard that scrolls when it shouldn't.
+- An index / list screen that doesn't use the available real estate, where alignment drifts row-to-row, or whose archetype doesn't match its data (a flat list when the data has workflow state → filter-chip buckets; a card grid when it should be a dense table; flat prose where a `<dl>` would surface structure; no master/detail when each item has rich inspection).
+- A screen that crowds out its results as data grows, runs out of colours, or doesn't stack on a phone (touch targets ≥ 44px).
+- A screen leaking raw ISO dates / `toString()` output, hard-coded colours or spacing instead of design tokens, redundant titles, inline forms that should be modals / sheets, missing search / pagination / refresh on a list that can grow.
+- A shared component used in multiple places where consistency across surfaces matters.
 
 **Wrong fit — tell the user and stop:**
 
-- A purely-functional admin / settings / dev page with no real-estate or scanability problem.
-- A payment surface (`/payment/cancelled`, the retry CTA in `/track`, the `Cart.svelte` <payment-processor> form construction). These are inside the payment-retry threat model in `docs/payment-retry-plan.md` — they need `/safe-edit`, not polish.
-- A request that's really a feature, not a polish — "add an FAQ section to the home page" needs a content plan, not the polish agent.
-- An asks-for-everything sweep ("polish all the pages"). Pick one and tell the user to invoke this command again for the next.
+- A one-line CSS tweak or a 5-pixel padding change — just edit it.
+- A purely functional settings / login / single-form screen with no real-estate or scanability problem, or a detail screen that already has rich UI (worse cost/value than index surfaces).
+- A feature request masquerading as polish ("add a chart of volume over time") — plan the content first (a design spec under `docs/design/`).
+- A blanket sweep ("polish all the pages") — pick one and tell the user to re-invoke for the next.
+- Anything that crosses an invariant — a payment / checkout surface, a paywall or entitlement gate, privacy clipping, an auth or row-level-security path. Those need `/safe-edit`, not polish.
 
-## Resolving the target
+## Resolving the target — and choosing the agent
 
 `$ARGUMENTS` can be:
 
-- A **route slug** (`/shop`, `/gallery`, `/returns`, `/contact`) — resolves to `frontend/src/routes/<slug>/+page.svelte`. The home page is `frontend/src/routes/+page.svelte`. Nested routes follow the obvious pattern (`/shop/[slug]` → `frontend/src/routes/shop/[slug]/+page.svelte`).
-- A **file path** (`frontend/src/lib/Cart.svelte`) — used as-is.
-- A **component name** (`Cart`, `Button`, `<payment-processor>Redirecting`) — resolve via `find frontend/src/lib -maxdepth 1 -name "<name>.svelte"`.
+- A **route slug** (`/settings`, `/reports`) → that route's page file in the web app's router.
+- A **file path** → used as-is.
+- A **component / widget name** → resolve with `find <app>/ -name "<Name>.<ext>"`.
+- A **`mobile:<screen>` shorthand**, if the project has a mobile app → that screen's file.
 
-If the argument is empty or "audit", list the candidate pages with a one-line "why this one matters most right now" and ask the user to pick. Don't blanket-sweep.
+Dispatch: a resolved path under the web app → the web polisher; under the mobile app → the mobile polisher. A bare name that exists on both platforms → **ask which** with `AskUserQuestion`; don't guess. Empty or "audit" → list one or two candidate index screens per platform with a one-line "why this one matters most right now", and ask the user to pick. Don't blanket-sweep.
 
 ## The flow
 
 1. **Pre-flight:**
    - Confirm the target file exists. If not, stop and report.
-   - Confirm `pnpm frontend check` passes on the working tree before you start — if it's already failing, something else is broken; fix that first.
-   - The repo convention is "don't run the dev server to visually verify UI/frontend changes" (per `CLAUDE.md`). The agent does not take screenshots; the operator reviews the page in their own browser session. No pre-flight check on a running dev server.
+   - Confirm the type-check passes on the tree before you start — if it already fails, something else is broken; fix that first.
+   - For a screenshot-verified platform, confirm the local stack the screenshot needs is reachable (dev server / API health endpoint, seed run at least once). If it isn't, tell the user how to start it and stop. Don't launch a simulator or device yourself; without one, the agent relies on source-level diff and the user's next run.
+   - **Pick the screenshot user** before spawning: if the surface is role- or tier-gated (an admin page, a paid-plan feature), use the seeded user whose role/tier unlocks it; otherwise the default seeded user.
 
-2. **Resolve target → invoke the agent:**
+2. **Spawn the agent:**
 
-   Spawn the `ui-polisher` agent with a prompt like:
+   > "Polish the UI/UX of `<resolved file path>`. Platform: `<web | mobile>`. The user's stated intent was: `<the original argument string>`. (Screenshot user: `<seeded user>`.) Follow your agent spec — audit, plan, edit, verify, report. Do not commit."
 
-   > "Polish the UI/UX of `<resolved file path>`. The user's stated intent was: `<the original argument string>`. Follow your agent spec: audit, plan, edit, verify, report. Do not commit. Respect the safety-critical guards in the cart and payment surfaces if your target overlaps with them."
+   Pass `isolation: "worktree"` when other sessions or agents are working in this checkout. The agent's spec covers the design language, screenshots, type-check and affected test updates. Trust it.
 
-   The agent's spec covers the design language, type-check, and any e2e selector updates. Trust it.
+3. **Relay the report.** Surface:
+   - The before/after screenshot paths.
+   - The files changed (`git diff --stat`, or the worktree branch's commits).
+   - Any test / selector updates the agent applied, so the user can sanity-check them.
+   - The "nothing lost" check — every control and datum on the old screen still reachable on the new one.
+   - The agent's "Notes for the human" section verbatim.
 
-3. **Relay the agent's report.** When it returns, surface:
-
-   - The list of files changed (run `git diff --stat` to confirm matches).
-   - Any e2e selector updates the agent applied so the user can sanity-check those edits.
-   - The "Notes for the human" section verbatim — including the agent's request that the user open `pnpm frontend dev` and review the page visually.
-
-4. **Wait for the user's call on the commit.** Do not pre-stage or pre-commit. When the user says yes:
-
-   - Stage the changed files explicitly (don't `git add -A` — risks pulling in scratch test output or screenshots an experimental run may have left behind).
-   - Commit message follows the repo's `content(<scope>):` convention seen in `git log --oneline` (the most recent UI polish to the cart was `content(cart): visual treatment for the CPA s49 clickwrap`). **No `Co-Authored-By` / "Generated with Claude Code" / robot-emoji footers** — the user-level rule in `~/.claude/CLAUDE.md` wins.
-   - Example: `git commit -m "content(<scope>): <one-liner>" -m "<3–5 line body explaining what archetype + which patterns applied + why>"`.
+4. **Land it when the user says yes.** Do not pre-stage or pre-commit.
+   - Commit path-scoped (`git commit -m "…" -- <paths>`; never `git add -A` — it risks pulling in screenshots or test artifacts) in a worktree cut from `origin/main`, never local `main`. A mirrored twin's files ride in the same commit as their source.
+   - Message follows the recent log's style — typically `ui(<scope>): <one-liner>` with a 3–5 line body naming the archetype and patterns applied. No `Co-Authored-By` / generated-by trailer.
+   - Push the branch and open a PR; never push `main`.
 
 ## Cost reality
 
-This command costs more than a normal edit — a full type-check, possibly an e2e re-run, an agent context. Don't burn it on a 5-pixel padding tweak — for that, the user edits directly. The command earns its cost on archetype-level or hierarchy-level changes (a flat product list that should be a card grid, a comma-list of materials that should be a `<dl>`, a clickwrap label that needs to clear CPA s49 conspicuousness, etc.).
+This command costs more than a normal edit (a screenshot pass, a full type-check, possibly an affected-test re-run, an agent context). It earns its cost on archetype- or hierarchy-level changes, not padding tweaks.
 
 ## What this command does NOT replace
 
-- `/check` for a pre-commit gate (code-review + test-gap + doc-hygiene).
-- `/safe-edit` for security- or payment-sensitive changes (cart submit, ITN handling, <payment-processor> form construction, anything inside `docs/payment-retry-plan.md`'s threat model).
-- `/audit/*` for periodic broad sweeps (secrets, XSS, deps, infra, cost-controls).
-- Visual verification. The operator runs `pnpm frontend dev` and reviews the page themselves — that's the repo convention.
+- `/check` for the pre-commit gate (code review + test gaps + doc hygiene).
+- `/ux-hunt` and `/a11y-hunt` (interaction and accessibility *defects* found by driving the app), `/persona` (domain users' point of view), `/ux-critique` (a design critique of a flow).
+- `/safe-edit` for security-sensitive or invariant-crossing changes.
+- `/audit/*` for periodic broad sweeps.
 
 ## Tone
 
 Don't narrate the agent's internal steps. The user sees:
 
-- A one-sentence "Resolving target → `<path>`. Spawning the polisher."
-- The agent's structured report (audit findings + changes + verification + notes), relayed.
-- A "Want me to commit?" question with the suggested commit message.
+- A one-sentence "Resolving target → `<path>` (platform). Spawning the polisher."
+- The agent's structured report, relayed.
+- A "Want me to land it?" question with the suggested commit message.

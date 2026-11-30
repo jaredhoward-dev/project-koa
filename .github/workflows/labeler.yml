@@ -18,7 +18,11 @@ jobs:
     name: apply path-based labels
     runs-on: ubuntu-latest
     permissions:
-      # `pull-requests: write` needed to attach labels to the PR.
+      # A job-level block replaces the workflow's `read-all`, so name every
+      # scope: the action fetches .github/labeler.yml through the API
+      # (`contents: read`; without it a private repo's run fails to read its
+      # own config) and attaches labels (`pull-requests: write`).
+      contents: read
       pull-requests: write
     steps:
       - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0

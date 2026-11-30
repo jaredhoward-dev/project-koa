@@ -1,0 +1,108 @@
+name: Compliance drift
+
+# Advisory guard against a change quietly invalidating the repo's privacy
+# posture (GDPR / CCPA / POPIA — whichever applies; see docs/STACK.md).
+#
+# The failure mode: a migration adds a column holding personal data and
+# nothing else changes. The data-subject export never learns to include it,
+# erasure never learns to redact it, and the record of processing keeps
+# describing a data set that no longer matches reality. Nothing fails — the
+# app works perfectly. It is only wrong on the day someone exercises a
+# data-subject right, which is exactly when being wrong is expensive.
+#
+# Every estate project with personal data runs a detector of the same
+# shape, each a pure function of {changed files, per-file diff}:
+#   pii-column      a migration's ADDED lines create or alter a table with a
+#                   personal-data-shaped column (email, phone, address,
+#                   *_name, birth, ip, user_agent, ...) and the data-model /
+#                   RoPA doc did not change in the same diff.
+#   outbound-host   application source gains a URL to a host that is not
+#                   local, not the project's own and not on a known list. If
+#                   it receives personal data it is a sub-processor: record it.
+#   sdk-dependency  a package manifest gains a known analytics / telemetry /
+#                   third-party SDK and the sub-processor doc did not change.
+# Findings are phrased "confirm", not "you broke it": it prompts a human
+# check, it is not authoritative.
+#
+# This workflow is the generic shell. The detector itself is per project
+# (its paths and doc names are the project's), at
+# scripts/check_compliance_drift.mjs with unit tests beside it in
+# scripts/check_compliance_drift.test.mjs — stdlib-only Node, no install.
+# Until that script exists this workflow posts a notice and passes, so it is
+# safe to ship in a repo that has no personal data. A repo that will never
+# hold personal data can delete it.
+#
+# Runs in `warn` mode: findings are printed and summarised but never fail
+# the build. Flip COMPLIANCE_DRIFT_MODE to `fail` once the signal has proven
+# itself low-noise. (Measured at introduction in the estate projects: zero
+# findings across their whole history, and it fires on a genuine PII
+# migration whose doc change is left out.)
+#
+# Its own tests run first: the detector is heuristic, and the tests asserting
+# it stays QUIET when the companion doc change is present are what keep it
+# from crying wolf. A failing self-test is reported as exactly that — not as
+# a compliance finding.
+#
+# CUSTOMISE: narrow `paths` to the migrations, source, manifests and
+# compliance docs the detector reads; a docs-only or CI-only PR cannot
+# produce a finding, so spending a runner on it is pure queue pressure.
+
+on:
+  pull_request:
+    paths:
+      - '**/migrations/**'
+      - '**/src/**'
+      - '**/package.json'
+      - '**/pyproject.toml'
+      - 'docs/**'
+      - 'scripts/check_compliance_drift*.mjs'
+      - '.github/workflows/compliance-drift.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compliance-drift:
+    name: Compliance drift advisory
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The detector diffs against the PR base; that commit has to exist
+          # locally for the diff to resolve.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Is there a detector?
+        id: present
+        run: |
+          if [ -f scripts/check_compliance_drift.mjs ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No scripts/check_compliance_drift.mjs in this repo, so there is nothing to run. Add the detector (see this workflow's header) once the repo stores personal data, or delete this workflow if it never will."
+          fi
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.present.outputs.present == 'true'
+        with:
+          node-version: 24
+
+      - name: Detector unit tests
+        if: steps.present.outputs.present == 'true' && hashFiles('scripts/check_compliance_drift.test.mjs') != ''
+        run: |
+          if ! node --test scripts/check_compliance_drift.test.mjs; then
+            echo "::error::The compliance-drift detector's own unit tests failed, so whatever it says about this diff cannot be trusted. This is not a compliance finding."
+            echo "Reproduce with: node --test scripts/check_compliance_drift.test.mjs (stdlib only, no install needed)."
+            exit 1
+          fi
+
+      - name: Run compliance-drift detector
+        if: steps.present.outputs.present == 'true'
+        env:
+          # 'warn' = print findings + summary, never fail the job.
+          # 'fail' = exit 1 when findings exist. Flip when ready to enforce.
+          COMPLIANCE_DRIFT_MODE: warn
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/check_compliance_drift.mjs

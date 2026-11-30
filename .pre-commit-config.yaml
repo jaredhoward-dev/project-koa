@@ -13,8 +13,31 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
         args: ["--maxkb=500"]
+      # The two hooks below REWRITE files. Byte-exact fixtures (files whose
+      # line endings, trailing blanks or missing final newline are the
+      # point: recorded protocol payloads, legacy-format samples, golden
+      # files) must be kept out of them, or `pre-commit install` silently
+      # corrupts the fixtures on the next commit that touches them.
+      #
+      # Fill in the regex ONCE, on the anchor (`&byte_exact`); the second
+      # hook reuses it. `^$` matches nothing (pre-commit's own default).
+      # Paths are repo-relative, e.g.
+      #   exclude: &byte_exact '^(tests/golden|fixtures/byte-exact)/'
+      # Only these mutating hooks skip them: gitleaks still scans fixtures
+      # (a real secret in a fixture is still a leak).
+      #
+      # Pair it with a `* -text` .gitattributes inside the fixture folder,
+      # so git doesn't normalise the line endings either, and list the
+      # folder in .github/codeql/codeql-config.yml's paths-ignore and the
+      # security-patterns hook's SKIP_GLOBS if those would flag it.
+      #
+      # This file is base-owned, but sync-projects.sh never overwrites a
+      # file a project already has, so a filled-in regex survives; carry it
+      # over by hand if you ever re-take this file from base.
       - id: end-of-file-fixer
+        exclude: &byte_exact '^$'
       - id: trailing-whitespace
+        exclude: *byte_exact
         args: ["--markdown-linebreak-ext=md"]
       - id: check-yaml
       - id: check-json

@@ -3,8 +3,8 @@ name: OpenSSF Scorecard
 # Weekly scorecard analysis — measures branch-protection rules,
 # action-pinning discipline, signed releases, code-review coverage,
 # vulnerability-management posture, etc. Result publishes to the
-# Security tab as SARIF + to the public scorecard.dev leaderboard so
-# a security badge can render in the README.
+# Security tab as SARIF + (optionally) to the public scorecard.dev
+# leaderboard so a security badge can render in the README.
 #
 # Why this instead of a hand-written checklist: the rubric is
 # maintained by the OpenSSF foundation and updates as supply-chain

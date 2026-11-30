@@ -1,0 +1,44 @@
+# .claude/hooks/security-patterns.local.sh — this project's pattern rules.
+#
+# Copy to security-patterns.local.sh (drop `.example`) and edit. It is
+# project-owned: base never ships the real file, so a template sync leaves
+# it alone. security-patterns.sh sources it (bash) after setting its
+# defaults; see that file's header for the variables and helpers.
+#
+# Keep each rule a grep for a bug class with a stable textual shape, say
+# WHY it exists and what to do instead, and test it in a project-owned
+# security-patterns.local.test.sh (base's security-patterns.test.sh covers
+# the mechanism only, against a synthetic local file).
+
+# Files the hook must never read or flag, repo-relative with a leading /.
+# Byte-exact fixtures belong here (and in the pre-commit exclude and
+# .github/codeql/codeql-config.yml, for the same reason).
+# SKIP_GLOBS+=('/path/to/byte-exact-fixtures/*')
+
+# Extra file types to scan.
+# SCAN_GLOBS+=('*.vue')
+
+# Built-in rules to turn off for this project.
+# DISABLE_RULES+=('machine-path')
+
+# project_rules() {
+#   # Example: a static frontend must not import private env, because its
+#   # value would ship to every visitor (SvelteKit's $env/*/private).
+#   if [[ "$REL" == /frontend/src/* ]]; then
+#     for ln in $(lines "\\\$env/(static|dynamic)/private"); do
+#       register "frontend-private-env" "$ln" \
+#         "Private env imported into the static frontend: its value would ship to the browser" \
+#         "Keep secrets in the backend; the frontend reads only \$env/static/public"
+#     done
+#   fi
+#
+#   # Example: a pure package (no I/O) that must run in the browser and on
+#   # the server alike. Scope to non-test source.
+#   # if [[ "$REL" == /packages/core/src/* && $IS_TEST -eq 0 ]]; then
+#   #   for ln in $(lines "from[[:space:]]+['\"](node:[a-z_/]+|fs|path)['\"/]|\bprocess\.|\bwindow\.|\bdocument\."); do
+#   #     register "core-purity" "$ln" \
+#   #       "Node or DOM API in the pure package" \
+#   #       "Take and return data; do the I/O in the caller"
+#   #   done
+#   # fi
+# }

@@ -1,0 +1,241 @@
+# STARTER — rename to deploy.yml and customise per stack before use.
+#
+# Release-gated deploy. Publishing a GitHub Release whose tag is
+# `<prefix>-vX.Y.Z` deploys; a bare tag push does nothing, so the release
+# notes are written up front and the deploy is a deliberate act:
+#
+#   gh release create web-v0.2.0 --target main --generate-notes
+#
+# Production deploys must clear every gate before they reach AWS:
+#
+#   1. Preflight (`guard`)  — no environment, no AWS. Refuses unless the tag
+#                             is a non-prerelease `<prefix>-v*` tag, its
+#                             commit is on `main`, and that commit has a
+#                             green `CI gate`. Cheap, and it runs before any
+#                             environment gate, so a wrong tag doesn't burn a
+#                             required-reviewer approval.
+#   2. Build (`build`)      — no environment, no AWS. Installs dependencies
+#                             and builds the artifacts. Third-party package
+#                             code (install scripts, build plugins) never runs
+#                             in a job that holds AWS credentials; the deploy
+#                             jobs only download what this job uploaded.
+#   3. Concurrency group    — `cancel-in-progress: false`, so two releases
+#                             never race each other to the same function.
+#                             Scoped per component — see the note on it.
+#   4. `environment:        — required reviewer + branch/tag restriction +
+#       production`           OIDC `:sub` claim alignment. Set up in
+#                             GitHub Settings -> Environments. EVERY deploy job
+#                             must set `environment: production`; an environment
+#                             with no required reviewer defeats the gate. The
+#                             templates estate scripts provision it:
+#                             `new-project-account.sh` for new in-org projects,
+#                             `backfill-prod-environment.sh` for existing repos.
+#
+# OIDC: every deploy job assumes the IAM role created by the bootstrap.
+# No long-lived AWS keys ever land in the repo. `AWS_DEPLOY_ROLE_ARN` is a
+# GitHub *secret* (because it embeds the account ID); `AWS_REGION` and
+# resource names are GitHub *variables* (non-sensitive). Both populated by
+# `templates/scripts/export-tf-vars.sh` after `terraform apply`. Only the
+# deploy jobs get `id-token: write`.
+#
+# Rollback / redeploy: run it manually with an older published tag
+#   gh workflow run deploy.yml -f tag=web-v0.1.0
+# which goes through the same preflight and approval. Migrations are
+# forward-only, so a rollback ships old code against the current schema;
+# expand/contract migrations are what keep that safe.
+
+name: Deploy (release-gated)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Published release tag to deploy (must start with <prefix>-v; an older tag rolls back).'
+        required: true
+        type: string
+
+# Per-component, and every OTHER release gets a group of its own. GitHub
+# keeps only one PENDING run per concurrency group, so with a shared group a
+# release for another component (which starts this workflow too, and is
+# skipped by the guard) replaced a queued real deploy and cancelled it — in
+# one estate project a backend release was cancelled by a web release's run.
+# CUSTOMISE: the prefix here must match TAG_PREFIX below.
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.event.release.tag_name, 'web-v')) && 'deploy-web' || format('deploy-web-other-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  # CUSTOMISE: tag prefix that gates this workflow (e.g. `web` -> `web-v0.2.0`).
+  TAG_PREFIX: web
+
+jobs:
+  # Gate 1: preflight. API calls only — no checkout, no third-party code.
+  guard:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          # Not this component's release: skip quietly (green), so other
+          # components' releases don't show as failed runs here.
+          if [[ -z "$tag" ]]; then
+            echo "No tag — refusing to deploy." >&2
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ "$tag" != ${TAG_PREFIX}-v* ]]; then
+            echo "Tag '$tag' isn't a deploy tag (expected '${TAG_PREFIX}-v*')." >&2
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ "$PRERELEASE" == "true" ]]; then
+            echo "Prerelease '$tag' — skipping production deploy." >&2
+            echo "should_deploy=false" >>"$GITHUB_OUTPUT"; exit 0
+          fi
+
+          # It IS this component's release, so from here a refusal is a
+          # failure, not a skip: someone asked for a deploy that must not run.
+          sha=$(gh api "repos/$REPO/commits/$tag" --jq .sha)
+          # On main: comparing main...<sha> reports "behind" or "identical"
+          # only when the commit is an ancestor of main.
+          status=$(gh api "repos/$REPO/compare/main...$sha" --jq .status)
+          if [[ "$status" != "behind" && "$status" != "identical" ]]; then
+            echo "::error::$tag points at $sha, which is not on main (compare: $status). Release from main only."
+            exit 1
+          fi
+          # Green CI gate on that exact commit. Absent counts as not green.
+          gate=$(gh api "repos/$REPO/commits/$sha/check-runs?check_name=CI%20gate" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions")] | sort_by(.completed_at) | last | .conclusion // "missing"')
+          if [[ "$gate" != "success" ]]; then
+            echo "::error::CI gate on $sha is '$gate', not 'success'. A deploy ships only a commit CI passed."
+            exit 1
+          fi
+          echo "Deploying '$tag' ($sha)."
+          echo "should_deploy=true" >>"$GITHUB_OUTPUT"
+
+  # Gate 2: build with no AWS session in reach. Upload exactly what ships.
+  build:
+    name: Build
+    needs: guard
+    if: needs.guard.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      # CUSTOMISE: toolchain + install + build per stack (pnpm build, python
+      # build, go compile, zip a Lambda, ...). Write the outputs to dist/.
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Gate 4 (the heavy one): `environment: production` triggers the required
+  # reviewer prompt in GitHub and pins the OIDC `:sub` claim that the deploy
+  # role's trust policy expects. Without this, the deploy role refuses to
+  # assume even with a valid OIDC token.
+  deploy-backend:
+    name: Deploy backend
+    needs: [guard, build]
+    if: needs.guard.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # OIDC
+    steps:
+      # No checkout: this job runs only the AWS CLI against the artifact the
+      # build job produced. Nothing from the dependency tree executes here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: deploy-backend-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # CUSTOMISE: AWS update step per stack. Pass `vars.*` through `env:`
+      # rather than interpolating `${{ }}` into the script. Run migrations
+      # BEFORE the new code goes live, and fail the job when they fail —
+      # `aws lambda invoke` exits 0 even when the function threw, so check
+      # FunctionError. Example for Lambda:
+      #   - name: Migrate, then update the API
+      #     env:
+      #       MIGRATE_FUNCTION_NAME: ${{ vars.MIGRATE_FUNCTION_NAME }}
+      #       LAMBDA_FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME }}
+      #     run: |
+      #       set -euo pipefail
+      #       aws lambda update-function-code --function-name "$MIGRATE_FUNCTION_NAME" \
+      #         --zip-file fileb://dist/migrate.zip
+      #       aws lambda wait function-updated --function-name "$MIGRATE_FUNCTION_NAME"
+      #       aws lambda invoke --function-name "$MIGRATE_FUNCTION_NAME" \
+      #         --cli-binary-format raw-in-base64-out --payload '{}' \
+      #         --cli-read-timeout 320 out.json > meta.json
+      #       if jq -e 'has("FunctionError")' meta.json; then cat out.json; exit 1; fi
+      #       aws lambda update-function-code --function-name "$LAMBDA_FUNCTION_NAME" \
+      #         --zip-file fileb://dist/lambda.zip --publish
+      #       aws lambda wait function-updated --function-name "$LAMBDA_FUNCTION_NAME"
+
+  # Frontend deploys after the backend so the static site never points at
+  # a stale API contract during the rollout window.
+  deploy-frontend:
+    name: Deploy frontend
+    needs: [guard, build, deploy-backend]
+    if: needs.guard.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: read
+      id-token: write # OIDC
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: aws-actions/configure-aws-credentials@d979d5b3a71173a29b74b5b88418bfda9437d885 # v6.1.1
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: deploy-frontend-${{ github.run_id }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # CUSTOMISE: sync + invalidate per stack.
+      # Example for S3 + CloudFront:
+      #   - env:
+      #       FRONTEND_BUCKET: ${{ vars.FRONTEND_BUCKET }}
+      #       DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+      #     run: |
+      #       set -euo pipefail
+      #       aws s3 sync dist/web/ "s3://$FRONTEND_BUCKET/" --delete
+      #       inv=$(aws cloudfront create-invalidation \
+      #         --distribution-id "$DISTRIBUTION_ID" \
+      #         --paths '/*' --query 'Invalidation.Id' --output text)
+      #       aws cloudfront wait invalidation-completed \
+      #         --distribution-id "$DISTRIBUTION_ID" --id "$inv"
